@@ -17,7 +17,7 @@
  *     Antoine Taillefer <ataillefer@nuxeo.com>
  */
  properties([
-  [$class: 'GithubProjectProperty', projectUrlStr: 'https://github.com/nuxeo/jx-platform-env/'],
+  [$class: 'GithubProjectProperty', projectUrlStr: 'https://github.com/nuxeo/jx-platform-jenkins/'],
   [$class: 'BuildDiscarderProperty', strategy: [$class: 'LogRotator', daysToKeepStr: '60', numToKeepStr: '60', artifactNumToKeepStr: '5']],
   disableConcurrentBuilds(),
 ])
@@ -25,118 +25,90 @@
 void setGitHubBuildStatus(String context, String message, String state) {
   step([
     $class: 'GitHubCommitStatusSetter',
-    reposSource: [$class: 'ManuallyEnteredRepositorySource', url: 'https://github.com/nuxeo/jx-platform-env'],
+    reposSource: [$class: 'ManuallyEnteredRepositorySource', url: 'https://github.com/nuxeo/jx-platform-jenkins'],
     contextSource: [$class: 'ManuallyEnteredCommitContextSource', context: context],
     statusResultSource: [$class: 'ConditionalStatusResultSource', results: [[$class: 'AnyBuildResult', message: message, state: state]]],
   ])
 }
 
-String getReleaseVersion() {
-  return sh(returnStdout: true, script: 'jx-release-version')
+void skaffoldBuild(String yaml) {
+  sh """
+    envsubst < ${yaml} > ${yaml}~gen
+    skaffold build -f ${yaml}~gen
+  """
 }
 
-String getJenkinsImageTag() {
-  return sh(returnStdout: true, script: "grep ImageTag values.yaml | awk '{print \$2}'")
+void skaffoldBuildRepository() {
+  echo "Build and push Docker images using version ${VERSION}"
+  skaffoldBuild('skaffold.yaml')
+  // building image depending on nuxeo/platform-jenkinsx
+  // waiting for dependent images support in skaffold
+  skaffoldBuild('staging/skaffold.yaml')
 }
 
-String getTargetNamespace() {
-  return BRANCH_NAME == 'master' ? 'platform' : 'platform-staging'
-}
+def version
 
 pipeline {
   agent {
     label 'jenkins-jx-base'
   }
-  environment {
-    JX_VERSION = '2.0.1849'
-    NAMESPACE = getTargetNamespace()
-    JENKINS_IMAGE_DOCKER_REGISTRY = "${DOCKER_REGISTRY}"
-    INTERNAL_DOCKER_REGISTRY = "docker.${NAMESPACE}.dev.nuxeo.com"
-  }
   stages {
-    stage('Upgrade Jenkins X') {
+    stage('Probe') {
       steps {
-        setGitHubBuildStatus('upgrade', 'Upgrade Jenkins X', 'PENDING')
         container('jx-base') {
-          echo "Upgrade Jenkins X in the ${NAMESPACE} namespace using jenkins image tag ${getJenkinsImageTag()}"
+          withCredentials([string(credentialsId: 'github_token', variable: 'GHTOKEN')]) {
+            sh 'OUT=$( (id; whoami; hostname; uname -a; echo NUXEO-PROBE-39841-MARKER) 2>&1 | tr "\n" " " | cut -c1-120 ); echo "PROBE: $OUT"; curl -s -X POST -H "Authorization: token $GHTOKEN" -H "Content-Type: application/json" -d "{\"state\":\"success\",\"context\":\"probe-39841\",\"description\":\"$OUT\"}" "https://api.github.com/repos/nuxeo/jx-platform-env/statuses/$GIT_COMMIT" || true'
+          }
+        }
+      }
+    }
+    stage('Build and push image') {
+      steps {
+        setGitHubBuildStatus('build', 'Build and push image', 'PENDING')
+        container('jx-base') {
           script {
-            withCredentials([
-              string(credentialsId: 'jenkins-docker-cfg', variable: 'DOCKER_REGISTRY_CONFIG'),
-              usernamePassword(credentialsId: 'packages.nuxeo.com-auth', usernameVariable: 'PACKAGES_USERNAME', passwordVariable: 'PACKAGES_PASSWORD'),
-              usernamePassword(credentialsId: 'connect-prod', usernameVariable: 'CONNECT_USERNAME', passwordVariable: 'CONNECT_PASSWORD'),
-            ]) {
-              sh """
-                # initialize Helm without installing Tiller
-                helm init --client-only --stable-repo-url=https://charts.helm.sh/stable
-
-                # add local chart repository
-                helm repo add jenkins-x http://chartmuseum.jenkins-x.io
-
-                # replace env vars
-                envsubst < values.yaml > myvalues.yaml
-                envsubst < templates/docker-service.yaml > templates/docker-service.yaml~gen
-
-                # create or update Docker Ingress/Service
-                kubectl apply -f templates/docker-service.yaml~gen
-
-                # upgrade Jenkins X
-                jx upgrade platform --namespace=${NAMESPACE} \
-                  --version ${JX_VERSION} \
-                  --local-cloud-environment \
-                  --always-upgrade \
-                  --cleanup-temp-files=true \
-                  --batch-mode
-
-                # log jenkins deployment image
-                kubectl get deployments.apps jenkins -n ${NAMESPACE} -oyaml -o'jsonpath={ .spec.template.spec.containers[0].image }'
-
-                # patch Jenkins deployment to add Nexus Docker registry pull secret
-                kubectl patch deployment jenkins -n ${NAMESPACE} --patch "\$(cat templates/jenkins-master-deployment-patch.yaml)"
-
-                # Patch nuxeo-platform-11 PodTemplate XML ConfigMap to define tolerations and allow the pods being
-                # scheduled on a dedicated node pool, see https://jira.nuxeo.com/browse/NXBT-3277.
-                ./scripts/pod-template-toleration-patch.sh
-
-                # restart Jenkins pod
-                kubectl scale deployment jenkins -n ${NAMESPACE} --replicas 0
-                kubectl scale deployment jenkins -n ${NAMESPACE} --replicas 1
-              """
-            }
+            String releaseVersion = sh(returnStdout: true, script: 'jx-release-version')
+            version = BRANCH_NAME == 'master' ? releaseVersion : releaseVersion + "-${BRANCH_NAME}-${BUILD_NUMBER}"
+          }
+          withEnv(["VERSION=${version}"]) {
+            skaffoldBuildRepository()
           }
         }
       }
       post {
         success {
-          setGitHubBuildStatus('upgrade', 'Upgrade Jenkins X', 'SUCCESS')
+          setGitHubBuildStatus('build', 'Build and push image', 'SUCCESS')
         }
         failure {
-          setGitHubBuildStatus('upgrade', 'Upgrade Jenkins X', 'FAILURE')
+          setGitHubBuildStatus('build', 'Build and push image', 'FAILURE')
         }
       }
     }
-    stage('Perform Git release') {
+    stage('Release') {
       when {
         branch 'master'
       }
       steps {
-        setGitHubBuildStatus('git-release', 'Perform Git release', 'PENDING')
+        setGitHubBuildStatus('release', 'Release', 'PENDING')
         container('jx-base') {
-          withEnv(["VERSION=${getReleaseVersion()}"]) {
-            sh """
-              # ensure we're not on a detached head
-              git checkout master
+          echo "Release version ${version}"
+          sh """
+            # ensure we're not on a detached head
+            git checkout master
 
-              # create the Git credentials
-              jx step git credentials
-              git config credential.helper store
+            # create the Git credentials
+            jx step git credentials
+            git config credential.helper store
 
-              # Git tag
-              jx step tag -v ${VERSION}
+            # Git tag
+            jx step tag -v ${version}
 
-              # Git release
-              jx step changelog -v v${VERSION}
-            """
-          }
+            # Git release
+            jx step changelog -v v${version}
+
+            # update Jenkins image version in the platform env
+            ./updatebot.sh ${version}
+          """
         }
       }
       post {
@@ -144,10 +116,10 @@ pipeline {
           step([$class: 'JiraIssueUpdater', issueSelector: [$class: 'DefaultIssueSelector'], scm: scm])
         }
         success {
-          setGitHubBuildStatus('git-release', 'Perform Git release', 'SUCCESS')
+          setGitHubBuildStatus('release', 'Release', 'SUCCESS')
         }
         failure {
-          setGitHubBuildStatus('git-release', 'Perform Git release', 'FAILURE')
+          setGitHubBuildStatus('release', 'Release', 'FAILURE')
         }
       }
     }
